@@ -1,7 +1,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
-  route, itemKey, scoreOf, templateKeys, resolveTemplate, checkProgress, readList, readQuestions,
+  route, itemKey, scoreOf, templateKeys, resolveTemplate, genericComment, commentForField,
+  checkProgress, readList, readQuestions,
 } = require('../ucas-evaluation-assistant.user.js');
 
 const base = 'https://jwxk.ucas.ac.cn/evaluate/';
@@ -120,6 +121,24 @@ test('模板逐题覆盖，课程和教师问卷的模板独立', () => {
   assert.deepEqual([...result.scores], [['题一', 2], ['题二', 4]]);
   assert.equal(result.comments.get('建议'), '我希望增加课程讨论时间。');
   assert.equal(resolveTemplate([]).scores.size, 0);
+});
+
+test('教师与课程的通用评语至少 15 个汉字，事实题保持手填', () => {
+  const prompts = ['这位老师的教学，你最喜欢什么？', '您对老师有哪些意见和建议？',
+    '1.这门课程我最喜欢什么？', '2.您对本课程有什么意见和建议？'];
+  for (const prompt of prompts) assert.ok((genericComment(prompt).match(/\p{Script=Han}/gu) ?? []).length >= 15);
+  assert.notEqual(genericComment(prompts[0]), genericComment(prompts[1]));
+  assert.equal(genericComment('每周花多少小时？'), '');
+});
+
+test('通用评语需要启用，用户文本优先，超长或过短的文本不填入', () => {
+  const preset = genericComment('最喜欢什么？');
+  const custom = '我希望将课堂练习安排在每个知识点讲解之后。';
+  assert.equal(commentForField(undefined, preset, false, 15, 200), '');
+  assert.equal(commentForField(undefined, preset, true, 15, 200), preset);
+  assert.equal(commentForField(custom, preset, true, 15, 200), custom);
+  assert.equal(commentForField('太短', preset, true, 15, 200), '');
+  assert.equal(commentForField(undefined, preset, true, 15, 20), '');
 });
 
 test('只有同类同学期评价从待评价变成已评价后才可跳下一项', () => {
