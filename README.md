@@ -27,6 +27,16 @@
 
 ## Agent harness 接入
 
+### 首次使用先确认安装
+
+每位用户首次使用时，先检查当前浏览器是否已有 Tampermonkey 和国科大评教助手。缺少任一项时，在点击安装或导入前先询问用户。说明 Tampermonkey 来自 [Edge 官方扩展商店](https://microsoftedge.microsoft.com/addons/detail/iikmkjmpaadaobahmlepeloendndfphd)，扩展权限以浏览器提示为准，本项目脚本只匹配国科大评教页面。如果 Edge 另外要求开启「允许用户脚本」或显示新的权限请求，请说明用途并等待用户确认。用户选择跳过时，可继续使用原网页表单。两项均已启用时，可直接进入评价列表。
+
+首次询问可用以下话术，并根据检查结果只保留需要执行的操作。
+
+> 当前浏览器还没有启用国科大评教助手。你是否同意从 Edge 官方商店安装 Tampermonkey，并导入本项目的评教脚本？浏览器会显示扩展所需权限。你也可以继续使用原网页表单。
+
+### 页面控件
+
 在同一个已登录且启用脚本的浏览器标签页中操作。面板根节点为 `#ucas-evaluation-assistant[data-api-version="1"]`，通过根节点的 `shadowRoot` 读取或操作内部控件。支持穿透开放 Shadow DOM 的浏览器工具可以直接按以下属性定位。
 
 | 用途 | DOM 属性 |
