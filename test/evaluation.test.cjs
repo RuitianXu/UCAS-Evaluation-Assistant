@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   route, itemKey, scoreOf, templateKeys, resolveTemplate, genericComment, commentForField,
-  checkProgress, readList, readQuestions,
+  checkProgress, readList, readQuestions, start,
 } = require('../ucas-evaluation-assistant.user.js');
 
 const base = 'https://jwxk.ucas.ac.cn/evaluate/';
@@ -153,4 +153,133 @@ test('只有同类同学期评价从待评价变成已评价后才可跳下一�
   assert.deepEqual(checkProgress([saved, saved], attempt, teacherList), { confirmed: false });
   assert.deepEqual(checkProgress([saved], attempt, teacherList), { confirmed: true, next: null, pending: false });
   assert.equal(checkProgress(rows, attempt, courseList), null);
+});
+
+function assistantFixture() {
+  const { form, radioGroups } = questionFixture(2, headers);
+  const [radios] = radioGroups;
+  const tableQuery = form.querySelectorAll;
+  for (const group of radioGroups) {
+    for (const radio of group.radios) {
+      radio.click = () => {
+        for (const option of group.radios) option.checked = option === radio;
+      };
+    }
+  }
+
+  const listeners = new Map();
+  const comment = {
+    name: 'reply', value: '', minLength: 15, maxLength: 200,
+    labels: [{ textContent: '您对老师有哪些意见和建议？' }], dispatchEvent() {},
+  };
+  Object.assign(form, {
+    querySelectorAll(selector) {
+      if (selector.startsWith('textarea')) return [comment];
+      if (selector.startsWith('input')) return [];
+      return tableQuery(selector);
+    },
+    contains: node => node === comment,
+    addEventListener: (type, listener) => listeners.set(type, listener),
+  });
+
+  const nodes = [];
+  function element(tag) {
+    const callbacks = new Map();
+    const node = {
+      tag, dataset: {}, style: {}, value: '', children: [],
+      append(child) { this.children.push(child); },
+      replaceChildren() { this.children.length = 0; },
+      attachShadow() { return element('shadow'); },
+      addEventListener: (type, callback) => callbacks.set(type, callback),
+      emit: type => callbacks.get(type)(),
+      setAttribute() {}, focus() {},
+    };
+    nodes.push(node);
+    return node;
+  }
+
+  const settings = new Map();
+  const session = new Map();
+  let observe;
+  let visibleError;
+  const window = {
+    location: new URL('/evaluate/evaluateTeacher/101/200/300/0', base),
+    document: {
+      body: element('body'), createElement: element, querySelector: () => form,
+      querySelectorAll: () => visibleError ? [{ textContent: visibleError, getClientRects: () => [1] }] : [],
+    },
+    sessionStorage: { getItem: key => session.get(key), setItem: (key, value) => session.set(key, value),
+      removeItem: key => session.delete(key) },
+    Event,
+    MutationObserver: class { constructor(callback) { observe = callback; } observe() {} },
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  start(window, { get: key => settings.get(key), set: (key, value) => settings.set(key, value) });
+  return {
+    byAction: action => nodes.find(node => node.dataset.ucasAction === action),
+    host: nodes.find(node => node.id === 'ucas-evaluation-assistant'),
+    comment, settings, session, radios,
+    nativeSave: () => listeners.get('submit')({ type: 'submit', isTrusted: true }),
+    showError(message) { visibleError = message; observe(); },
+  };
+}
+
+test('首次使用不会将空表单标为可核对，快速配置只写空白项且默认不存模板', () => {
+  const { byAction, host, comment, settings, radios } = assistantFixture();
+  assert.equal(host.dataset.state, 'setup');
+  assert.equal(byAction('fill-template').textContent, '配置第一份评价');
+  byAction('fill-template').emit('click');
+  assert.equal(host.dataset.state, 'setup');
+  radios.radios[0].click();
+  byAction('quick-score').value = '4';
+  byAction('quick-comment').value = '太短';
+  byAction('apply-current').emit('click');
+  assert.match(byAction('quick-status').textContent, /至少需要 15 字/);
+  assert.equal(host.dataset.scoresComplete, 0);
+  byAction('quick-comment').value = '';
+  byAction('apply-current').emit('click');
+  assert.equal(host.dataset.state, 'incomplete');
+  assert.equal(host.dataset.scoresComplete, 2);
+  assert.equal(host.dataset.commentsComplete, 0);
+  assert.equal(host.dataset.missing, 1);
+  assert.equal(radios.radios[0].checked, true);
+  assert.equal(comment.value, '');
+  assert.equal(settings.size, 0);
+});
+
+test('切换范围保留未保存草稿，快速配置按明确选择复用', () => {
+  const { byAction, host, comment, settings } = assistantFixture();
+  const scope = byAction('scope');
+  const score = byAction('score-field');
+  score.value = '2';
+  scope.value = '0';
+  scope.emit('change');
+  assert.equal(score.value, '');
+  scope.value = '2';
+  scope.emit('change');
+  assert.equal(score.value, '2');
+  assert.equal(settings.size, 0);
+  byAction('quick-score').value = '4';
+  byAction('quick-generic').checked = true;
+  byAction('quick-scope').value = '0';
+  byAction('apply-current').emit('click');
+  assert.equal(host.dataset.state, 'review');
+  assert.ok(comment.value.length >= 15);
+  assert.equal(settings.get('template/teacher').scores[0][1], 4);
+});
+
+test('收到明确的保存失败信息后保留正文并允许重新保存', () => {
+  const { byAction, host, comment, session, nativeSave, showError } = assistantFixture();
+  comment.value = '建议增加课堂案例，帮助同学理解课程的核心内容。';
+  nativeSave();
+  assert.equal(host.dataset.state, 'save-pending');
+  showError('请输入验证码');
+  assert.equal(host.dataset.state, 'save-error');
+  assert.match(byAction('status').textContent, /验证码/);
+  assert.match(comment.value, /课堂案例/);
+  assert.equal(session.size, 0);
+  nativeSave();
+  assert.equal(host.dataset.state, 'save-pending');
+  assert.equal(session.size, 1);
 });

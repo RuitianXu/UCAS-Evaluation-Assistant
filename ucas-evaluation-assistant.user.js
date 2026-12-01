@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         国科大评教助手
 // @namespace    UCAS-Evaluation-Assistant
-// @version      0.2.0
+// @version      0.3.0
 // @description  辅助填写个人评价模板，保留教务系统原生保存流程
 // @match        https://jwxk.ucas.ac.cn/evaluate/*
 // @grant        GM_getValue
@@ -148,7 +148,49 @@
 
   function commentForField(custom, preset, useGeneric, minLength, maxLength) {
     const text = custom || (useGeneric ? preset : '');
-    return text && text.trim().length >= minLength && (maxLength < 0 || text.length <= maxLength) ? text : '';
+    return text && !commentIssue(text, minLength, maxLength) ? text : '';
+  }
+
+  function commentIssue(text, minLength, maxLength) {
+    if (!text.trim()) return '尚未填写';
+    if (text.trim().length < minLength) return '至少需要 ' + minLength + ' 字';
+    if (maxLength >= 0 && text.length > maxLength) return '最多可填 ' + maxLength + ' 字';
+    return '';
+  }
+
+  function formProgress(questions, comments, extraGroups, texts) {
+    const missing = [];
+    let scores = 0;
+    let written = 0;
+    for (const { question, key, options } of questions) {
+      if ([...options.values()].some(option => option.checked)) scores++;
+      else missing.push({ kind: 'score', key, title: question, reason: '尚未评分' });
+    }
+    for (const { node, key, title } of comments) {
+      const minimum = node.minLength;
+      const maximum = node.maxLength;
+      const issue = commentIssue(node.value, minimum, maximum);
+      if (!issue) {
+        written++;
+        continue;
+      }
+      const draftIssue = !node.value && texts.get(key) && commentIssue(texts.get(key), minimum, maximum);
+      missing.push({ kind: 'comment', key, title, reason: draftIssue ? '模板评语' + draftIssue : issue });
+    }
+    for (const [index, group] of extraGroups.entries()) {
+      if (group.some(input => input.checked)) continue;
+      const [input] = group;
+      const description = input.type === 'checkbox' ? '附加多选题' : '附加单选题';
+      missing.push({ kind: 'extra', key: input.name, title: description + ' ' + (index + 1), reason: '请在原表单核对并填写' });
+    }
+    return { scores, written, missing };
+  }
+
+  function saveError(message) {
+    const text = message.trim();
+    if (!text || text.length > 200) return '';
+    const error = /错误|不正确|无效|失败|过期|不能为空|尚未|未填写|请填写|请输入|请先|请选择|至少|不得|不足/;
+    return error.test(text) && /验证码|验证问题|主观题|评语|评分|题目|提交失败|保存失败/.test(text) ? text : '';
   }
 
   function checkProgress(rows, attempt, current) {
@@ -273,18 +315,86 @@
     const keys = templateKeys(current);
     const presets = new Map(comments.map(({ key, title }) => [key, genericComment(title)]).filter(([, text]) => text));
     const genericKey = 'generic-comments/' + current.kind;
+    const scoreNames = new Set(questions.map(({ options }) => options.get(1).name));
+    const extraGroups = new Map();
+    for (const input of form.querySelectorAll('input:is([type="radio"],[type="checkbox"])[name]:not(:disabled)')) {
+      if (scoreNames.has(input.name) || input.hidden || !input.getClientRects().length) continue;
+      if (!extraGroups.has(input.name)) extraGroups.set(input.name, []);
+      extraGroups.get(input.name).push(input);
+    }
+    const levels = ['不符合／不满意', '较不符合／较不满意', '一般', '符合／满意', '非常符合／非常满意'];
+    function addScores(select, emptyLabel) {
+      add(select, 'option', emptyLabel).value = '';
+      for (const [index, name] of levels.entries()) add(select, 'option', name).value = String(index + 1);
+    }
+
+    const fill = add(content, 'button', '填充模板', 'fill-template');
+    const quick = add(content, 'details');
+    const quickTitle = add(quick, 'summary', '快速配置当前评价', 'open-quick-setup');
+    const quickFields = add(quick, 'section');
+    const quickScore = add(add(quickFields, 'label', '统一评分 '), 'select', '', 'quick-score');
+    addScores(quickScore, '请选择');
+    const quickComments = comments.map(({ key: fieldKey, title, node }) => {
+      const area = add(add(quickFields, 'label', title), 'textarea', '', 'quick-comment');
+      area.dataset.question = fieldKey;
+      if (node.minLength > 0) area.placeholder = '至少 ' + node.minLength + ' 字';
+      return [fieldKey, area];
+    });
+    let quickGeneric;
     if (presets.size) {
-      const generic = add(content, 'details');
+      const generic = add(quickFields, 'details');
       add(generic, 'summary', '预览通用评语', 'preview-generic');
       const options = add(generic, 'section');
       for (const { key, title } of comments) {
         if (presets.has(key)) add(options, 'p', title + ' ' + presets.get(key));
       }
-      const toggle = add(add(options, 'label', '允许通用评语补足空白文本题 '), 'input', '', 'use-generic');
+      quickGeneric = add(add(options, 'label', '本次应用时使用通用评语补足空白 '), 'input', '', 'quick-generic');
+      quickGeneric.type = 'checkbox';
+      const toggle = add(add(options, 'label', '每次填充模板时使用通用评语补足空白 '), 'input', '', 'use-generic');
       toggle.type = 'checkbox';
       toggle.checked = store.get(genericKey) === true;
-      toggle.addEventListener('change', () => store.set(genericKey, toggle.checked));
+      toggle.addEventListener('change', () => {
+        store.set(genericKey, toggle.checked);
+        updateSetup();
+      });
     }
+    const quickScope = add(add(quickFields, 'label', '复用范围 '), 'select', '', 'quick-scope');
+    add(quickScope, 'option', '仅当前表单').value = '';
+    add(quickScope, 'option', '记住供本课程复用').value = '1';
+    add(quickScope, 'option', '记住供所有同类问卷复用').value = '0';
+    const quickApply = add(quickFields, 'button', '应用到当前表单', 'apply-current');
+    const quickStatus = add(quickFields, 'p', '', 'quick-status');
+    quickStatus.setAttribute('role', 'status');
+
+    const progressDetails = add(content, 'details');
+    const progressTitle = add(progressDetails, 'summary', '', 'progress');
+    const missingList = add(progressDetails, 'ul');
+    let appliedTexts = new Map();
+    function updateProgress() {
+      const { scores, written, missing } = formProgress(questions, comments, [...extraGroups.values()], appliedTexts);
+      progressTitle.textContent = '评分 ' + scores + '/' + questions.length + ' · 评语 ' + written + '/' + comments.length;
+      const extra = missing.filter(entry => entry.kind === 'extra').length;
+      if (extraGroups.size) progressTitle.textContent += ' · 附加题 ' + (extraGroups.size - extra) + '/' + extraGroups.size;
+      missingList.replaceChildren();
+      for (const { kind, key: fieldKey, title, reason } of missing) {
+        const row = add(missingList, 'li', title + ' · ' + reason);
+        Object.assign(row.dataset, { ucasMissing: kind, question: fieldKey, reason });
+      }
+      Object.assign(host.dataset, { scoresComplete: scores, scoresTotal: questions.length,
+        commentsComplete: written, commentsTotal: comments.length, missing: missing.length });
+      return missing.length;
+    }
+
+    function updateSetup() {
+      const { scores, comments: texts } = resolveTemplate(keys.map(id => store.get(id)));
+      const hasMatch = questions.some(({ key: fieldKey }) => scores.has(fieldKey)) ||
+        comments.some(({ key: fieldKey }) => texts.has(fieldKey)) || (presets.size && store.get(genericKey) === true);
+      fill.textContent = hasMatch ? '填充模板' : '配置第一份评价';
+      quickTitle.textContent = hasMatch ? '快速配置当前评价' : '配置评分与评语';
+      if (!hasMatch) quick.open = true;
+      return hasMatch;
+    }
+
     const scope = add(add(content, 'label', '模板范围 '), 'select', '', 'scope');
     for (const [index, name] of ['全局', '本课程', '本课程的当前教师'].slice(0, keys.length).entries()) {
       add(scope, 'option', name).value = String(index);
@@ -293,18 +403,13 @@
     const editor = add(content, 'details');
     add(editor, 'summary', '编辑评分和评语模板', 'open-template');
     const fields = add(editor, 'section');
-    const levels = ['不符合／不满意', '较不符合／较不满意', '一般', '符合／满意', '非常符合／非常满意'];
     const bulk = add(add(fields, 'label', '批量设置编辑器评分 '), 'select', '', 'bulk-score');
-    add(bulk, 'option', '请选择').value = '';
-    for (const [index, name] of levels.entries()) add(bulk, 'option', name).value = String(index + 1);
+    addScores(bulk, '请选择');
     const applyBulk = add(fields, 'button', '设置全部评分', 'apply-bulk-score');
     const scoreFields = questions.map(({ key: questionKey, question }) => {
       const select = add(add(fields, 'label', question + ' '), 'select', '', 'score-field');
       select.dataset.question = questionKey;
-      add(select, 'option', '使用上一级或手填').value = '';
-      for (const [index, name] of levels.entries()) {
-        add(select, 'option', name).value = String(index + 1);
-      }
+      addScores(select, '使用上一级或手填');
       return [questionKey, select];
     });
     const commentFields = comments.map(({ key: fieldKey, title }) => {
@@ -316,14 +421,30 @@
       if (bulk.value) for (const [, field] of scoreFields) field.value = bulk.value;
     });
 
+    const drafts = new Map();
+    const editorFields = [bulk, ...[...scoreFields, ...commentFields].map(([, field]) => field)];
+    const editorValues = () => editorFields.map(field => field.value);
+    let loadedValues;
+    let selectedScope = scope.value;
+    const editorChanged = () => editorFields.some((field, index) => field.value !== loadedValues[index]);
     function loadEditor() {
-      const template = resolveTemplate([store.get(keys[Number(scope.value)])]);
+      const template = resolveTemplate([store.get(keys[Number(selectedScope)])]);
       bulk.value = '';
       for (const [id, field] of scoreFields) field.value = template.scores.get(id) ?? '';
       for (const [id, field] of commentFields) field.value = template.comments.get(id) ?? '';
+      loadedValues = editorValues();
+      const draft = drafts.get(selectedScope);
+      if (draft) {
+        for (const [index, field] of editorFields.entries()) field.value = draft[index];
+      }
     }
 
-    scope.addEventListener('change', loadEditor);
+    scope.addEventListener('change', () => {
+      if (editorChanged()) drafts.set(selectedScope, editorValues());
+      else drafts.delete(selectedScope);
+      selectedScope = scope.value;
+      loadEditor();
+    });
     loadEditor();
     const save = add(fields, 'button', '保存此范围的模板', 'save-template');
     save.addEventListener('click', () => {
@@ -338,19 +459,19 @@
         else texts.delete(fieldKey);
       }
       store.set(id, { scores: [...scores], comments: [...texts] });
+      drafts.delete(selectedScope);
+      loadedValues = editorValues();
+      updateSetup();
       status.textContent = '模板已保存。点击“填充模板”应用到当前表单。';
     });
 
-    const fill = add(content, 'button', '填充模板', 'fill-template');
-    fill.addEventListener('click', () => {
+    function applyTemplate({ scores, comments: texts }, useGeneric) {
       const fresh = readQuestions(form);
       if (!fresh || fresh.length !== questions.length || fresh.some((question, index) => question.key !== questions[index].key)) {
         host.dataset.state = 'unsupported';
         status.textContent = '评分表结构已变化，请刷新后重新核对。';
-        return;
+        return false;
       }
-      const { scores, comments: texts } = resolveTemplate(keys.map(id => store.get(id)));
-      const useGeneric = store.get(genericKey) === true;
       let scoreCount = 0;
       let commentCount = 0;
       for (const { key: questionKey, options } of fresh) {
@@ -367,23 +488,124 @@
         node.dispatchEvent(new window.Event('change', { bubbles: true }));
         commentCount++;
       }
-      Object.assign(host.dataset, { state: 'review', filledScores: scoreCount, filledComments: commentCount });
-      status.textContent = '已填充 ' + scoreCount + ' 项评分和 ' + commentCount + ' 条评语。请核对原表单并手填验证码。';
+      appliedTexts = texts;
+      const missing = updateProgress();
+      progressDetails.open = missing > 0;
+      Object.assign(host.dataset, { state: missing ? 'incomplete' : 'review', filledScores: scoreCount, filledComments: commentCount });
+      status.textContent = missing
+        ? '还有 ' + missing + ' 项待处理。请查看完成度下的明细。'
+        : '请核对原表单，输入验证码后点击网页的“保存”。';
+      return true;
+    }
+
+    fill.addEventListener('click', () => {
+      if (!updateSetup()) {
+        quickScore.focus();
+        return;
+      }
+      applyTemplate(resolveTemplate(keys.map(id => store.get(id))), store.get(genericKey) === true);
     });
 
-    const note = '请在原表单核对评价，手填验证码，再点击原网页的“保存”。';
+    quickApply.addEventListener('click', () => {
+      const entered = new Map(quickComments.map(([fieldKey, field]) => [fieldKey, field.value.trim()]));
+      const quickTexts = new Map();
+      quickStatus.textContent = '';
+      for (const { key: fieldKey, title, node } of comments) {
+        const text = entered.get(fieldKey) || (quickGeneric?.checked ? presets.get(fieldKey) : '');
+        if (!text) continue;
+        const issue = commentIssue(text, node.minLength, node.maxLength);
+        if (issue) {
+          quickStatus.textContent = title + ' · ' + issue;
+          quickComments.find(([id]) => id === fieldKey)[1].focus();
+          return;
+        }
+        quickTexts.set(fieldKey, text);
+      }
+      const quickScores = quickScore.value ? questions.map(({ key: fieldKey }) => [fieldKey, Number(quickScore.value)]) : [];
+      if (!quickScores.length && !quickTexts.size) {
+        quickStatus.textContent = '请至少选择评分或填写一条评语。';
+        return;
+      }
+      const answers = { scores: quickScores, comments: quickTexts };
+      const template = resolveTemplate([...keys.map(id => store.get(id)), answers]);
+      if (!applyTemplate(template, store.get(genericKey) === true)) return;
+      if (quickScope.value) {
+        const id = keys[Number(quickScope.value)];
+        const saved = resolveTemplate([store.get(id), answers]);
+        store.set(id, { scores: [...saved.scores], comments: [...saved.comments] });
+        if (scope.value === quickScope.value && !editorChanged()) loadEditor();
+      }
+      updateSetup();
+      quick.open = false;
+      progressTitle.focus();
+    });
+
+    const note = '先配置评分与评语，或在原表单填写。';
     const waiting = storedAttempt(sessionStorage)?.key === key;
     if (waiting) host.dataset.state = 'save-pending';
     status.textContent = waiting
       ? '上次保存尚未确认。请查看教务系统提示或返回列表核对状态。' : note;
+    const remaining = updateProgress();
+    if (!updateSetup() && !waiting && remaining) host.dataset.state = 'setup';
+    if (!waiting && !remaining) {
+      host.dataset.state = 'review';
+      status.textContent = '请核对原表单，输入验证码后点击网页的“保存”。';
+    }
+    form.addEventListener('input', event => {
+      if (!event.isTrusted || !event.target.matches('textarea,input:is([type="radio"],[type="checkbox"])')) return;
+      const missing = updateProgress();
+      if (!['ready', 'setup', 'incomplete', 'review'].includes(host.dataset.state)) return;
+      host.dataset.state = missing ? 'incomplete' : 'review';
+      status.textContent = missing ? '还有 ' + missing + ' 项待处理。请查看完成度下的明细。'
+        : '请核对原表单，输入验证码后点击网页的“保存”。';
+    });
+
+    let saveTimeout;
+    const errorSelector = '[role="alert"],[role="alertdialog"],.alert-danger,.invalid-feedback,.layer-msg,.layui-layer-content,label.error,.field-error';
+    function visibleErrors() {
+      return new Set([...document.querySelectorAll(errorSelector)].filter(node =>
+        node.getClientRects().length && window.getComputedStyle(node).visibility !== 'hidden')
+        .map(node => saveError(label(node))).filter(Boolean));
+    }
+    let previousErrors = visibleErrors();
+
+    function showSaveError(message) {
+      window.clearTimeout(saveTimeout);
+      if (storedAttempt(sessionStorage)?.key === key) sessionStorage.removeItem(attemptKey);
+      host.dataset.state = 'save-error';
+      status.textContent = '请修正后重新保存。' + message;
+    }
+
+    const observer = new window.MutationObserver(() => {
+      if (!['save-pending', 'save-unconfirmed'].includes(host.dataset.state)) return;
+      const errors = visibleErrors();
+      const message = [...errors].find(error => !previousErrors.has(error));
+      previousErrors = errors;
+      if (message) showSaveError(message);
+    });
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ['class', 'style', 'hidden', 'role'] });
+    form.addEventListener('invalid', event => {
+      if (host.dataset.state !== 'save-pending') return;
+      const field = event.target.labels?.[0];
+      showSaveError([label(field), event.target.validationMessage].filter(Boolean).join(' ') || '请检查网页标出的字段。');
+    }, true);
+
     function trackSave(event) {
       if (!event.isTrusted) return;
       try {
+        if (event.type === 'click' || host.dataset.state !== 'save-pending') previousErrors = visibleErrors();
         sessionStorage.setItem(attemptKey, JSON.stringify({
           kind: current.kind, term: current.term, key, wasPending: context?.status === 'pending', time: Date.now(),
         }));
         host.dataset.state = 'save-pending';
         status.textContent = '已尝试保存，等待教务系统结果。';
+        window.clearTimeout(saveTimeout);
+        saveTimeout = window.setTimeout(() => {
+          if (host.dataset.state !== 'save-pending') return;
+          host.dataset.state = 'save-unconfirmed';
+          status.textContent = '仍在当前表单。请查看教务系统提示。若已保存，可返回列表核对。';
+        }, 8_000);
       } catch {
         status.textContent = '无法记录保存进度，请以教务系统显示为准。';
       }
@@ -403,11 +625,16 @@
     if (current?.page === 'list') {
       const rows = readList(window.document, current, window.location.href);
       if (rows) showList(window, current, rows);
+      else {
+        const { host, status } = panel(window.document, '国科大评教助手', current);
+        host.dataset.state = 'unsupported';
+        status.textContent = '助手无法识别此页的评价列表。请刷新页面，或使用教务系统原列表。';
+      }
     }
   }
 
   if (typeof module === 'object' && module.exports) {
-    module.exports = { route, itemKey, scoreOf, templateKeys, resolveTemplate, genericComment, commentForField,
+    module.exports = { route, itemKey, scoreOf, templateKeys, resolveTemplate, genericComment, commentForField, formProgress, saveError,
       checkProgress, readList, readQuestions, start };
   } else {
     start(window, { get: key => GM_getValue(key, null), set: (key, value) => GM_setValue(key, value) });
